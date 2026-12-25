@@ -1,4 +1,4 @@
-# FRS Plant Data Pipeline
+# FRS Facility Data Pipeline
 
 Manufacturer → plants lookup and plant enrichment built on **open, no-API-key EPA data**
 (Envirofacts FRS/TRI/GHGRP tables and ECHO REST services).
@@ -10,7 +10,7 @@ it requires a NAAS `UserId`/`Password` issued only to federal, state, local, and
 ## Quickstart
 
 ```bash
-cd frs-plant-data-pipeline
+cd frs-facility-data-pipeline
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
