@@ -27,7 +27,7 @@ only to federal, state, local and tribal agencies.
 ## What you get
 
 - **One name in, plants out.** Search, dedupe, enrich and export in a single command.
-- **Batch lists.** Run a CSV or TXT file of company names. No CRM or HubSpot IDs needed.
+- **Batch lists.** Run a CSV or TXT file of company names. No CRM IDs needed.
 - **Aliases.** `"SpaceX,Space Exploration Technologies"` searches both names; trailing legal suffixes are stripped (`"Nucor Corporation"` is searched as `"Nucor"`).
 - **Joined on one key.** Every EPA program record is joined through the FRS `registry_id`.
 - **Disk cache.** `--cache-dir` reuses EPA responses for 24 hours.
