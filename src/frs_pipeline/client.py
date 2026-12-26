@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 
 ENVIROFACTS = "https://data.epa.gov/efservice/"
 ECHO = "https://echodata.epa.gov/echo/"
-USER_AGENT = "frs-plant-data-pipeline/0.1 (personal research)"
+USER_AGENT = "frs-facility-data-pipeline/0.1 (open-source research)"
 
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
@@ -226,9 +226,7 @@ class EpaClient:
 
     def search_frs_by_name(self, name: str, limit: int = 500, begins_with: bool = False) -> list[dict[str, Any]]:
         op = "BEGINNING" if begins_with else "CONTAINING"
-        return self.efs(
-            f"frs_facility_site/primary_name/{op}/{_segment(name.upper())}/rows/0:{max(0, limit - 1)}/JSON"
-        )
+        return self.efs(f"frs_facility_site/primary_name/{op}/{_segment(name.upper())}/rows/0:{max(0, limit - 1)}/JSON")
 
     def search_echo_by_name(
         self, name: str, max_rows: int = 500, naics: str | None = None

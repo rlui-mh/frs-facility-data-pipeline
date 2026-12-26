@@ -174,7 +174,7 @@ class EnrichedPlant:
 
     @property
     def plant_status(self) -> str:
-        """"closed", "operating", "conflicting" or "unknown", from the TRI flag and air permit.
+        """ "closed", "operating", "conflicting" or "unknown", from the TRI flag and air permit.
 
         An unset TRI closed flag is not evidence that a plant is running, so on its own
         it gives "unknown".

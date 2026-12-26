@@ -74,7 +74,9 @@ class FakeEpaClient:
         for rid, tuples in self.s["naics_by_registry"].items():
             for queried_acr, pid, row_acr, code, primary in tuples:
                 if pid == program_id:
-                    rows.append({"pgm_sys_acrnm": row_acr, "pgm_sys_id": pid, "naics_code": code, "primary_indicator": primary})
+                    rows.append(
+                        {"pgm_sys_acrnm": row_acr, "pgm_sys_id": pid, "naics_code": code, "primary_indicator": primary}
+                    )
         return rows
 
     def get_echo_dfr(self, registry_id: str):

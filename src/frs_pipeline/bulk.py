@@ -25,8 +25,9 @@ import io
 import logging
 import zipfile
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -60,8 +61,9 @@ def _iter_csv_sources(bulk_dir: Path, needle: str) -> Iterator[tuple[str, io.Tex
                             continue
                         seen.add(base)
                         with zf.open(member) as raw:
-                            yield f"{path.name}:{member}", io.TextIOWrapper(
-                                raw, encoding="utf-8", errors="replace", newline=""
+                            yield (
+                                f"{path.name}:{member}",
+                                io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline=""),
                             )
                     elif base.endswith(".ZIP") and needle in base:
                         # NEI national zip contains one zip per EPA region.
@@ -78,8 +80,9 @@ def _iter_csv_sources(bulk_dir: Path, needle: str) -> Iterator[tuple[str, io.Tex
                                         continue
                                     seen.add(Path(m2).name.upper())
                                     with inner.open(m2) as raw2:
-                                        yield f"{path.name}:{member}:{m2}", io.TextIOWrapper(
-                                            raw2, encoding="utf-8", errors="replace", newline=""
+                                        yield (
+                                            f"{path.name}:{member}:{m2}",
+                                            io.TextIOWrapper(raw2, encoding="utf-8", errors="replace", newline=""),
                                         )
 
 
@@ -138,9 +141,7 @@ class BulkIndex:
     ) -> dict[str, list[dict[str, str]]]:
         return self._get("ORGANIZATION_FILE", "registry_id", registry_ids, states)
 
-    def contacts(
-        self, registry_ids: Iterable[str], states: set[str] | None = None
-    ) -> dict[str, list[dict[str, str]]]:
+    def contacts(self, registry_ids: Iterable[str], states: set[str] | None = None) -> dict[str, list[dict[str, str]]]:
         return self._get("CONTACT_FILE", "registry_id", registry_ids, states)
 
     def facilities(
@@ -186,7 +187,11 @@ class BulkIndex:
                     continue  # same regional file extracted and/or inside another zip
                 seen_files.add(base)
                 upper_name = name.upper()
-                if region_tags and "_R" in upper_name and not any(t + ".ZIP" in upper_name or t + ".CSV" in upper_name for t in region_tags):
+                if (
+                    region_tags
+                    and "_R" in upper_name
+                    and not any(t + ".ZIP" in upper_name or t + ".CSV" in upper_name for t in region_tags)
+                ):
                     continue
                 reader = csv.DictReader(fh)
                 if reader.fieldnames:
