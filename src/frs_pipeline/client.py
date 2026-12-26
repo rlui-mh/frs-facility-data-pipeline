@@ -89,11 +89,18 @@ class EpaClient:
                         return resp.json()
                     except ValueError as exc:
                         raise EpaApiError(f"Non-JSON response from {resp.url}: {resp.text[:200]}") from exc
-            except (requests.Timeout, requests.ConnectionError) as exc:
+            except requests.HTTPError as exc:
+                raise EpaApiError(str(exc)) from exc
+            except (
+                requests.Timeout,
+                requests.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,  # connection dropped mid-body
+                requests.exceptions.ContentDecodingError,
+            ) as exc:
                 self._last_request = time.monotonic()
                 last_err = exc
                 log.debug("network error %s (attempt %s)", exc, attempt + 1)
-            except requests.HTTPError as exc:
+            except requests.RequestException as exc:
                 raise EpaApiError(str(exc)) from exc
             if attempt < self.retries:
                 time.sleep(self.backoff * (2**attempt))
@@ -182,7 +189,11 @@ class EpaClient:
     def get_echo_dfr(self, registry_id: str) -> dict[str, Any]:
         """ECHO Detailed Facility Report: coordinates, permits, NAICS by source, TRI history."""
         data = self.get_json(ECHO + "dfr_rest_services.get_dfr", {"output": "JSON", "p_id": registry_id})
-        return data.get("Results", {}) if isinstance(data, dict) else {}
+        results = (data.get("Results") or {}) if isinstance(data, dict) else {}
+        if results.get("Error"):
+            err = results["Error"]
+            raise EpaApiError(str(err.get("ErrorMessage", err)) if isinstance(err, dict) else str(err))
+        return results
 
     # ------------------------------------------------------------------ TRI
     def get_tri_facilities(self, registry_id: str) -> list[dict[str, Any]]:

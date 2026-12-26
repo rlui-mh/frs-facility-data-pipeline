@@ -20,6 +20,7 @@ import csv
 import json
 import logging
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -27,6 +28,7 @@ from .bulk import BulkIndex, clean
 from .client import EpaApiError, EpaClient
 from .models import (
     Affiliation,
+    ComplianceSummary,
     Contact,
     EnrichedPlant,
     EquipmentSignal,
@@ -35,6 +37,7 @@ from .models import (
     Plant,
     Pollutant,
     Program,
+    ReleaseYear,
 )
 
 log = logging.getLogger(__name__)
@@ -59,9 +62,24 @@ def _f(value: Any) -> float | None:
     try:
         if value in (None, ""):
             return None
-        return float(str(value).replace(",", ""))
+        return float(str(value).replace(",", "").replace("$", ""))
     except (TypeError, ValueError):
         return None
+
+
+def _duns(value: Any) -> str | None:
+    s = clean(value)
+    return None if s is None or s.upper() == "NA" else s
+
+
+def _tri_closed(row: dict[str, Any]) -> bool | None:
+    return {"1": True, "0": False}.get(clean(row.get("fac_closed_ind")) or "")
+
+
+def _sum_known(values: Iterable[float | None]) -> float | None:
+    """Sum of the known values, or None when nothing was reported."""
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
 
 
 def _split_codes(value: Any) -> list[str]:
@@ -86,9 +104,14 @@ def _merge(plants: dict[str, Plant], plant: Plant, via: str) -> None:
         return
     if via not in existing.matched_via:
         existing.matched_via.append(via)
-    for attr in ("name", "address", "city", "state", "postal_code", "county", "epa_region", "tri_parent_company"):
+    for attr in ("name", "address", "city", "state", "postal_code", "county", "epa_region", "tri_parent_company", "tri_parent_duns"):
         if getattr(existing, attr) in (None, "") and getattr(plant, attr) not in (None, ""):
             setattr(existing, attr, getattr(plant, attr))
+    # A site can hold several TRI ids; it only counts as closed when all of them are.
+    if existing.tri_closed is None:
+        existing.tri_closed = plant.tri_closed
+    elif plant.tri_closed is not None:
+        existing.tri_closed = existing.tri_closed and plant.tri_closed
     for code in plant.naics_codes:
         if code not in existing.naics_codes:
             existing.naics_codes.append(code)
@@ -112,6 +135,8 @@ def _plant_from_tri(row: dict[str, Any]) -> Plant | None:
         epa_region=clean(row.get("region")),
         tri_facility_ids=[clean(row.get("tri_facility_id"))] if clean(row.get("tri_facility_id")) else [],
         tri_parent_company=clean(row.get("standardized_parent_company")) or clean(row.get("parent_co_name")),
+        tri_parent_duns=_duns(row.get("parent_co_db_num")),
+        tri_closed=_tri_closed(row),
     )
 
 
@@ -158,8 +183,16 @@ def search_manufacturer(
     max_per_source: int = 500,
     state: str | None = None,
     manufacturing_only: bool = False,
+    exclude_closed: bool = False,
 ) -> Manufacturer:
     """Find candidate plants for a manufacturer name and dedupe by registry_id."""
+
+    def note_if_capped(src: str, fetched: int, total: int | None = None) -> None:
+        if total is not None and total > fetched:
+            result.notes.append(f"{src}: only {fetched} of {total} matches were read (max per source {max_per_source})")
+        elif total is None and fetched >= max_per_source:
+            result.notes.append(f"{src}: stopped at the {max_per_source}-row limit; there may be more matches")
+
     plants: dict[str, Plant] = {}
     result = Manufacturer(query=name)
     for src in sources:
@@ -167,6 +200,7 @@ def search_manufacturer(
             if src == "tri_parent":
                 rows = client.search_tri_by_parent(name, max_per_source)
                 result.source_counts[src] = len(rows)
+                note_if_capped(src, len(rows))
                 for r in rows:
                     p = _plant_from_tri(r)
                     if p:
@@ -174,6 +208,7 @@ def search_manufacturer(
             elif src == "tri_name":
                 rows = client.search_tri_by_facility_name(name, max_per_source)
                 result.source_counts[src] = len(rows)
+                note_if_capped(src, len(rows))
                 for r in rows:
                     p = _plant_from_tri(r)
                     if p:
@@ -181,6 +216,7 @@ def search_manufacturer(
             elif src == "echo_name":
                 total, rows = client.search_echo_by_name(name, max_per_source)
                 result.source_counts[src] = total
+                note_if_capped(src, len(rows), total)
                 for r in rows:
                     p = _plant_from_echo(r)
                     if p:
@@ -188,6 +224,7 @@ def search_manufacturer(
             elif src == "frs_name":
                 rows = client.search_frs_by_name(name, max_per_source)
                 result.source_counts[src] = len(rows)
+                note_if_capped(src, len(rows))
                 for r in rows:
                     p = _plant_from_frs(r)
                     if p:
@@ -210,8 +247,12 @@ def search_manufacturer(
                 p.matched_via.append("non_manufacturing_naics")
         found = [p for p in found if "non_manufacturing_naics" not in p.matched_via]
 
-    # TRI parent matches first (highest precision), then plants seen by several sources.
-    found.sort(key=lambda p: ("tri_parent" not in p.matched_via, -len(p.matched_via), p.state or "", p.name or ""))
+    if exclude_closed:
+        found = [p for p in found if not p.tri_closed]
+
+    # Plants TRI marks as closed go last. Otherwise TRI parent matches come first (highest
+    # precision), then plants seen by several sources.
+    found.sort(key=lambda p: (bool(p.tri_closed), "tri_parent" not in p.matched_via, -len(p.matched_via), p.state or "", p.name or ""))
     result.plants = found
     return result
 
@@ -262,8 +303,77 @@ def _dfr_naics(dfr: dict[str, Any]) -> list[str]:
     return codes
 
 
+def _air_permits(dfr: dict[str, Any]) -> list[dict[str, Any]]:
+    """ICIS-Air permits, operating ones first."""
+    permits = [p for p in dfr.get("Permits") or [] if p.get("EPASystem") == "ICIS-Air"]
+    return sorted(permits, key=lambda p: (clean(p.get("FacilityStatus")) or "").upper() != "OPERATING")
+
+
+def _compliance(dfr: dict[str, Any]) -> ComplianceSummary | None:
+    rows = (dfr.get("EnforcementComplianceSummaries") or {}).get("Summaries") or []
+    if not rows:
+        return None
+    dates = []
+    for r in rows:
+        try:
+            dates.append(datetime.strptime(str(r.get("LastInspection")), "%m/%d/%Y").date())
+        except ValueError:
+            continue
+    inspections = _sum_known(_f(r.get("Inspections")) for r in rows)
+    actions = _sum_known(_f(r.get("FormalActions")) for r in rows)
+    return ComplianceSummary(
+        inspections_5yr=None if inspections is None else int(inspections),
+        last_inspection=max(dates).isoformat() if dates else None,
+        formal_actions_5yr=None if actions is None else int(actions),
+        penalties_5yr_usd=_sum_known(_f(r.get("TotalPenalties")) for r in rows),
+    )
+
+
+def _release_history(dfr: dict[str, Any]) -> list[ReleaseYear]:
+    """Yearly TRI totals, newest first, summed over every TRI id at the site."""
+    by_year: dict[str, list[dict[str, Any]]] = {}
+    for src in (dfr.get("TRIHistory") or {}).get("Sources") or []:
+        for r in src.get("ReleaseYear") or []:
+            year = clean(r.get("Year"))
+            if year and year.isdigit():
+                by_year.setdefault(year, []).append(r)
+    return [
+        ReleaseYear(
+            year=y,
+            on_site_lb=_sum_known(_f(r.get("TotalOnSiteReleases")) for r in rows),
+            off_site_lb=_sum_known(_f(r.get("TotalOffSiteReleases")) for r in rows),
+            total_lb=_sum_known(_f(r.get("TotalReleasesTransfers")) for r in rows),
+        )
+        for y, rows in sorted(by_year.items(), reverse=True)
+    ]
+
+
+def _chem_key(name: str) -> str:
+    return name.lower().replace("(in grams)", "").strip()
+
+
+def _dfr_chemical_totals(dfr: dict[str, Any]) -> tuple[str | None, dict[str, float]]:
+    """(latest year, {chemical: on-site releases + off-site transfers}) from the ECHO report."""
+    tri = dfr.get("TRIReleases") or {}
+    header = (tri.get("Header") or [{}])[0]
+    years = {k: v for k, v in header.items() if k.startswith("Year") and str(v).isdigit()}
+    if not years:
+        return None, {}
+    column = max(years, key=lambda k: int(years[k]))
+    totals: dict[str, float] = {}
+    for c in tri.get("Chemicals") or []:
+        amount = _f(c.get(f"{column}Pounds"))
+        if c.get("ChemicalName") and amount is not None:
+            totals[_chem_key(c["ChemicalName"])] = amount
+    return str(years[column]), totals
+
+
 def _tri_contacts_and_pollutants(
-    client: EpaClient, tri_id: str, notes: list[str], with_releases: bool
+    client: EpaClient,
+    tri_id: str,
+    notes: list[str],
+    with_releases: bool,
+    dfr_totals: tuple[str | None, dict[str, float]] = (None, {}),
 ) -> tuple[str | None, int, list[Contact], list[Pollutant]]:
     try:
         forms = client.get_tri_forms(tri_id)
@@ -311,7 +421,13 @@ def _tri_contacts_and_pollutants(
         )
         add(f.get("certif_name"), "TRI certifying official", None, None, f.get("certif_official_title"))
         chem = clean(f.get("cas_chem_name")) or clean(f.get("tri_chem_id")) or "unknown"
-        pol = Pollutant(name=chem, year=latest, unit="lb", source="tri_reporting_form")
+        # TRI reports dioxins (category N150) in grams and every other chemical in pounds.
+        unit = "g" if clean(f.get("tri_chem_id")) == "N150" or "dioxin and" in chem.lower() else "lb"
+        pol = Pollutant(name=chem, year=latest, unit=unit, source="tri_reporting_form")
+        total_year, totals = dfr_totals
+        if _chem_key(chem) in totals:
+            pol.total_with_transfers = totals[_chem_key(chem)]
+            pol.total_with_transfers_year = total_year
         if with_releases and f.get("doc_ctrl_num"):
             try:
                 rel = client.get_tri_releases(str(f["doc_ctrl_num"]))
@@ -329,7 +445,12 @@ def _tri_contacts_and_pollutants(
                     any_val = True
             pol.total_release = round(total, 3) if any_val else None
         pollutants.append(pol)
-    pollutants.sort(key=lambda p: -(p.total_release or 0))
+
+    def pounds(p: Pollutant) -> float:
+        amount = p.total_release if p.total_release is not None else p.total_with_transfers
+        return (amount or 0) / (453.592 if p.unit == "g" else 1)
+
+    pollutants.sort(key=pounds, reverse=True)
     chemicals = {p.name for p in pollutants}
     return latest, len(chemicals), contacts, pollutants
 
@@ -374,14 +495,26 @@ def enrich_plant(
     bulk: BulkIndex | None = None,
     bulk_rows: dict[str, dict[str, list[dict[str, str]]]] | None = None,
     with_releases: bool = True,
-    with_naics_lookup: bool = True,
+    with_naics_lookup: bool | None = None,
+    detailed_releases: bool = False,
+    program_rows: list[dict[str, Any]] | None = None,
 ) -> EnrichedPlant:
-    """Pull everything available for one registry_id."""
+    """Pull everything available for one registry_id.
+
+    with_naics_lookup: query frs_naics once per program id. ``None`` does so only when the
+    ECHO report has no NAICS codes.
+    detailed_releases: request on-site releases by medium, one call per TRI form. Without
+    it, that happens only when the ECHO report has no per-chemical totals.
+    with_releases: ``False`` never makes the per-form calls.
+    program_rows: frs_program_facility rows, when the caller already has them.
+    """
     notes: list[str] = []
     plant = plant or Plant(registry_id=registry_id)
 
     try:
         site = client.get_facility_site(registry_id)
+        if not site:
+            notes.append("registry_id not found in frs_facility_site")
     except EpaApiError as exc:
         site = None
         notes.append(f"facility site lookup failed: {exc}")
@@ -394,11 +527,9 @@ def enrich_plant(
         plant.county = clean(site.get("county_name")) or plant.county
         plant.epa_region = clean(site.get("epa_region_code")) or plant.epa_region
         plant.site_type = clean(site.get("site_type_name")) or plant.site_type
-    else:
-        notes.append("registry_id not found in frs_facility_site")
 
     try:
-        prog_rows = client.get_programs(registry_id)
+        prog_rows = client.get_programs(registry_id) if program_rows is None else program_rows
     except EpaApiError as exc:
         prog_rows = []
         notes.append(f"program lookup failed: {exc}")
@@ -420,7 +551,7 @@ def enrich_plant(
                 break
 
     naics = _dfr_naics(dfr)
-    if with_naics_lookup:
+    if with_naics_lookup or (with_naics_lookup is None and not naics):
         for c in _naics_from_programs(client, programs, notes):
             if c not in naics:
                 naics.append(c)
@@ -434,6 +565,8 @@ def enrich_plant(
     enriched.distinct_program_count = len(enriched.program_acronyms)
     enriched.naics_codes = naics
     enriched.manufacturing_naics = is_manufacturing_naics(naics)
+    enriched.compliance = _compliance(dfr)
+    enriched.release_history = _release_history(dfr)
 
     # TRI
     tri_ids = [p.program_id for p in programs if p.acronym == "TRIS"]
@@ -443,7 +576,13 @@ def enrich_plant(
         tri_facs = []
         notes.append(f"TRI facility lookup failed: {exc}")
     if tri_facs:
-        tf = tri_facs[0]
+        # Describe the plant by a TRI id that is still open when it has several.
+        tf = next((t for t in tri_facs if _tri_closed(t) is False), tri_facs[0])
+        flags = [c for c in map(_tri_closed, tri_facs) if c is not None]
+        if flags:
+            plant.tri_closed = all(flags)
+        enriched.tri_parent_duns = _duns(tf.get("parent_co_db_num"))
+        enriched.tri_foreign_parent_duns = _duns(tf.get("foreign_parent_co_db_num"))
         enriched.tri_facility_id = clean(tf.get("tri_facility_id"))
         enriched.tri_parent_company = clean(tf.get("standardized_parent_company")) or clean(tf.get("parent_co_name"))
         fp = clean(tf.get("foreign_parent_co_name"))
@@ -474,8 +613,13 @@ def enrich_plant(
         enriched.tri_facility_id = tri_ids[0]
 
     if enriched.tri_facility_id:
+        dfr_totals = _dfr_chemical_totals(dfr)
         latest, n_chem, contacts, pollutants = _tri_contacts_and_pollutants(
-            client, enriched.tri_facility_id, notes, with_releases
+            client,
+            enriched.tri_facility_id,
+            notes,
+            with_releases and (detailed_releases or not dfr_totals[1]),
+            dfr_totals,
         )
         enriched.tri_latest_year = latest
         enriched.tri_chemical_count = n_chem
@@ -501,14 +645,16 @@ def enrich_plant(
             )
 
     # Air permit universe from ECHO DFR permits (Major / Synthetic Minor / Minor emissions)
-    for p in dfr.get("Permits") or []:
-        if p.get("EPASystem") == "ICIS-Air" and p.get("Universe"):
-            enriched.air_permit_universe = clean(p.get("Universe"))
+    air_permits = _air_permits(dfr)
+    enriched.air_permit_status = next((s for p in air_permits if (s := clean(p.get("FacilityStatus")))), None)
+    for air in air_permits:
+        if clean(air.get("Universe")):
+            enriched.air_permit_universe = clean(air.get("Universe"))
             enriched.equipment_signals.append(
                 EquipmentSignal(
                     kind="air_permit_universe",
                     unit_type=enriched.air_permit_universe,
-                    description=clean(p.get("Areas")),
+                    description=clean(air.get("Areas")),
                     source="echo_dfr",
                 )
             )
@@ -604,6 +750,9 @@ def add_nei_units(enriched: EnrichedPlant, rows: list[dict[str, str]]) -> None:
                 "processes": set(),
             },
         )
+        if u["design_capacity"] is None and clean(r.get("design capacity")):
+            u["design_capacity"] = clean(r.get("design capacity"))
+            u["capacity_uom"] = clean(r.get("design capacity uom"))
         if clean(r.get("eis process id")):
             u["processes"].add(clean(r.get("eis process id")))
     for uid, u in units.items():
@@ -629,13 +778,24 @@ def run_pipeline(
     manufacturing_only: bool = False,
     bulk_dir: str | None = None,
     with_releases: bool = True,
+    max_per_source: int = 500,
+    exclude_closed: bool = False,
+    with_naics_lookup: bool | None = None,
+    detailed_releases: bool = False,
 ) -> tuple[Manufacturer, list[EnrichedPlant]]:
     manufacturer = search_manufacturer(
-        client, name, sources=sources, state=state, manufacturing_only=manufacturing_only
+        client,
+        name,
+        sources=sources,
+        max_per_source=max_per_source,
+        state=state,
+        manufacturing_only=manufacturing_only,
+        exclude_closed=exclude_closed,
     )
     selected = manufacturer.plants[: max(0, limit)]
     bulk = BulkIndex(bulk_dir) if bulk_dir else None
     preloaded: dict[str, dict[str, list[dict[str, str]]]] | None = None
+    program_rows: dict[str, list[dict[str, Any]]] = {}
     if bulk is not None and bulk.available and selected:
         ids = [p.registry_id for p in selected]
         states = {p.state.upper() for p in selected if p.state} or None
@@ -649,7 +809,8 @@ def run_pipeline(
         for p in selected:
             tri_ids.extend(p.tri_facility_ids)
             try:
-                tri_ids.extend(x.program_id for x in _programs(client.get_programs(p.registry_id)) if x.acronym == "TRIS")
+                program_rows[p.registry_id] = client.get_programs(p.registry_id)
+                tri_ids.extend(x.program_id for x in _programs(program_rows[p.registry_id]) if x.acronym == "TRIS")
             except EpaApiError:
                 pass
         regions = {p.epa_region for p in selected if p.epa_region}
@@ -658,9 +819,20 @@ def run_pipeline(
     for p in selected:
         try:
             enriched.append(
-                enrich_plant(client, p.registry_id, plant=p, bulk=bulk, bulk_rows=preloaded, with_releases=with_releases)
+                enrich_plant(
+                    client,
+                    p.registry_id,
+                    plant=p,
+                    bulk=bulk,
+                    bulk_rows=preloaded,
+                    with_releases=with_releases,
+                    with_naics_lookup=with_naics_lookup,
+                    detailed_releases=detailed_releases,
+                    program_rows=program_rows.get(p.registry_id),
+                )
             )
         except EpaApiError as exc:
+            manufacturer.notes.append(f"enriching {p.registry_id} failed: {exc}")
             log.warning("enrich %s failed: %s", p.registry_id, exc)
     return manufacturer, enriched
 

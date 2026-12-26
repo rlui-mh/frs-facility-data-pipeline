@@ -8,9 +8,9 @@ import requests
 
 from frs_pipeline.bulk import BulkIndex
 from frs_pipeline.cli import main
-from frs_pipeline.client import EpaClient
+from frs_pipeline.client import EpaApiError, EpaClient
 from frs_pipeline.discovery import enrich_plant, export, run_pipeline, search_manufacturer
-from frs_pipeline.models import EnrichedPlant
+from frs_pipeline.models import EnrichedPlant, Plant, ReleaseYear
 
 HONDA_AL = "110012234251"
 NUCOR_AR = "110000452180"
@@ -60,7 +60,7 @@ def test_enrich_honda_alabama_core_programs_tri(fake_client):
     public = [c for c in e.contacts if c.role == "TRI public contact"]
     assert any(c.name == "MICHELLE TURNER" and c.phone == "2053555000" for c in public)
     assert any(c.email and "HONDA" in c.email for c in public)
-    assert e.pollutants and e.pollutants[0].total_release is not None
+    assert e.pollutants and e.pollutants[0].total_with_transfers is not None
     assert e.ghgrp and e.ghgrp.reported_subparts == ["C"]
     assert e.ghgrp.latest_co2e_metric_tons and e.ghgrp.latest_co2e_metric_tons > 0
     assert e.air_permit_universe == "Major Emissions"
@@ -171,6 +171,156 @@ def test_client_404_means_no_rows():
 
     c = EpaClient(min_interval=0, session=Session())
     assert c.get_programs("0") == []
+
+
+def test_client_retries_connection_dropped_mid_body():
+    class Session:
+        headers: dict = {}
+        calls = 0
+
+        def get(self, url, params=None, timeout=None):
+            self.calls += 1
+            raise requests.exceptions.ChunkedEncodingError("cut")
+
+    s = Session()
+    c = EpaClient(retries=1, min_interval=0, backoff=0, session=s)
+    m, plants = run_pipeline(c, "Nucor", sources=["tri_parent"])
+    assert s.calls == 2 and plants == []
+    assert "tri_parent failed" in m.notes[0]
+
+
+def test_echo_report_error_is_raised():
+    class Session:
+        headers: dict = {}
+
+        def get(self, url, params=None, timeout=None):
+            return _Resp(200, {"Results": {"Error": {"ErrorMessage": "bad id"}}})
+
+    with pytest.raises(EpaApiError, match="bad id"):
+        EpaClient(min_interval=0, session=Session()).get_echo_dfr("0")
+
+
+def test_closed_plants_are_flagged_and_ranked_last(fake_client):
+    m = search_manufacturer(fake_client, "Nucor", sources=["tri_parent"])
+    assert [p.registry_id for p in m.plants if p.tri_closed] == [p.registry_id for p in m.plants[-3:]]
+    assert {p.registry_id for p in m.plants[-3:]} == {"110000356338", "110071434011", "110069443221"}
+    kept = search_manufacturer(fake_client, "Nucor", sources=["tri_parent"], exclude_closed=True)
+    assert len(kept.plants) == 89
+
+
+def test_site_with_one_open_tri_id_is_not_closed(fake_client, samples):
+    row = samples["tri_parent_nucor"][0]
+    rows = [{**row, "fac_closed_ind": "1"}, {**row, "tri_facility_id": "OTHER", "fac_closed_ind": "0"}]
+    fake_client.search_tri_by_parent = lambda name, limit=500: rows
+    (plant,) = search_manufacturer(fake_client, "Nucor", sources=["tri_parent"]).plants
+    assert plant.tri_closed is False
+
+
+@pytest.mark.parametrize(
+    "tri_closed, air, expected",
+    [
+        (True, None, "closed"),
+        (None, "Permanently Closed", "closed"),
+        (True, "Operating", "conflicting"),
+        (False, "Permanently Closed", "conflicting"),
+        (False, "Operating", "operating"),
+        (False, None, "unknown"),
+    ],
+)
+def test_plant_status(tri_closed, air, expected):
+    e = EnrichedPlant(plant=Plant("1", tri_closed=tri_closed), air_permit_status=air)
+    assert e.plant_status == expected == e.to_dict()["plant_status"]
+
+
+def test_parent_duns(fake_client):
+    m = search_manufacturer(fake_client, "Nucor", sources=["tri_parent"])
+    assert sum(p.tri_parent_duns is not None for p in m.plants) == 91
+    assert "NA" not in {p.tri_parent_duns for p in m.plants}
+    e = enrich_plant(fake_client, HONDA_AL)
+    assert e.tri_parent_duns == "008860389"
+    assert e.tri_foreign_parent_duns is None  # EPA sent "NA"
+
+
+def test_default_enrichment_skips_redundant_requests(fake_client):
+    e = enrich_plant(fake_client, HONDA_AL)
+    assert fake_client.request_count == 7
+    assert "naics" not in fake_client.calls and "tri_rel" not in fake_client.calls
+    full = enrich_plant(fake_client, HONDA_AL, with_naics_lookup=True)
+    assert set(full.naics_codes) == set(e.naics_codes)
+
+
+def test_missing_echo_report_falls_back_to_per_record_requests(fake_client):
+    e = enrich_plant(fake_client, HONDA_IN)  # no ECHO report in the fixtures
+    assert "336110" in e.naics_codes
+    assert "naics" in fake_client.calls and "tri_rel" in fake_client.calls
+    fake_client.calls.clear()
+    enrich_plant(fake_client, HONDA_IN, with_releases=False)
+    assert "tri_rel" not in fake_client.calls
+
+
+def test_release_amounts_keep_separate_meanings_and_units(fake_client):
+    e = enrich_plant(fake_client, NUCOR_AR, detailed_releases=True)
+    by_name = {p.name: p for p in e.pollutants}
+    zinc = by_name["Zinc compounds"]
+    assert zinc.total_release == pytest.approx(5367.13) and zinc.unit == "lb"
+    assert (zinc.total_with_transfers, zinc.total_with_transfers_year) == (13243986, "2024")
+    dioxin = by_name["Dioxin and dioxin-like compounds"]
+    assert (dioxin.total_release, dioxin.unit, dioxin.total_with_transfers) == (1.38, "g", 1)
+
+
+def test_sales_signals_in_flat_row(fake_client, bulk_dir):
+    row = enrich_plant(fake_client, NUCOR_AR, bulk=BulkIndex(bulk_dir)).to_flat_row()
+    assert (row["plant_status"], row["tri_closed"]) == ("operating", False)
+    assert row["tri_parent_duns"] == "003446796"
+    assert (row["inspections_5yr"], row["last_inspection"]) == (6, "2026-05-21")
+    assert (row["formal_actions_5yr"], row["penalties_5yr_usd"]) == (3, 15042)
+    assert (row["tri_total_lb_latest"], row["tri_total_lb_latest_year"]) == (15228752, "2024")
+    assert row["tri_total_change_1yr_pct"] == -1.4
+    assert row["tri_total_change_5yr_pct"] == -20.0
+    assert row["tri_total_lb_by_year"].startswith("2024=15228752; 2023=15443672")
+    assert row["equipment_capacities"]
+
+
+def test_release_change_needs_the_exact_base_year():
+    e = EnrichedPlant(plant=Plant("1"), release_history=[ReleaseYear("2024", total_lb=5), ReleaseYear("2021", total_lb=9)])
+    assert e.release_change_pct(1) is None
+
+
+def test_plant_without_echo_data_has_blank_signals():
+    row = EnrichedPlant(plant=Plant("1")).to_flat_row()
+    assert row["inspections_5yr"] is None and row["penalties_5yr_usd"] is None
+    assert row["tri_total_lb_latest"] is None and row["plant_status"] == "unknown"
+
+
+def test_capped_searches_are_noted(fake_client):
+    m = search_manufacturer(fake_client, "Honda", max_per_source=3)
+    assert len(m.notes) == 3
+    assert any("echo_name: only 3 of 2284" in n for n in m.notes)
+    assert not search_manufacturer(fake_client, "Nucor", sources=["tri_parent"]).notes
+
+
+def test_failed_site_lookup_is_not_reported_as_missing(fake_client):
+    def fail(registry_id):
+        raise EpaApiError("timeout")
+
+    fake_client.get_facility_site = fail
+    notes = enrich_plant(fake_client, HONDA_AL).notes
+    assert any("lookup failed" in n for n in notes) and not any("not found" in n for n in notes)
+
+
+def test_bulk_pipeline_fetches_programs_once(fake_client, bulk_dir):
+    run_pipeline(fake_client, "Honda", limit=1, sources=["tri_parent"], bulk_dir=bulk_dir)
+    assert fake_client.calls.count("programs") == 1
+
+
+def test_cli_pipeline_csv_without_out(fake_client, monkeypatch, tmp_path, capsys):
+    import frs_pipeline.cli as cli
+
+    monkeypatch.setattr(cli, "EpaClient", lambda **kw: fake_client)
+    path = tmp_path / "x.csv"
+    assert main(["pipeline", "Honda", "--limit", "1", "--csv", str(path)]) == 0
+    assert len(list(csv.DictReader(path.open()))) == 1
+    assert f"wrote {path}" in capsys.readouterr().out
 
 
 @pytest.mark.live

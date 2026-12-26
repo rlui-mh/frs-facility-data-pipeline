@@ -32,7 +32,7 @@ frs-pipeline pipeline "Nucor" --limit 5 --bulk-dir data/bulk --out out/nucor_bul
 Run tests (offline, recorded EPA fixtures):
 
 ```bash
-pytest -q            # 10 passed, 1 skipped (the live test)
+pytest -q            # offline; the live test is skipped
 pytest -q --live     # also runs the live EPA test
 ```
 
@@ -60,6 +60,33 @@ No single open EPA endpoint catches every plant: name searches miss subsidiaries
 3. **Optional trims:** `--manufacturing-only` (NAICS `31`–`33`) and `--state XX` drop non-manufacturing offices and depots.
 
 On a live `"Nucor"` run: `tri_parent=92`, `echo_name=305`, `frs_name=256` → **329 unique `registry_id`s**.
+
+Plants that TRI marks as closed are ranked last; `--exclude-closed` drops them. When a source has
+more matches than were read, the run prints a note: raise `--max-per-source` (default 500) to read more.
+
+### Requests per plant
+Enrichment takes about 7 requests per plant, because NAICS codes and release totals come from the one
+ECHO facility report. If that report lacks them, the pipeline falls back to one request per program
+id or TRI form. To always make those requests, use:
+
+- `--full-naics`: NAICS for every program id.
+- `--detailed-releases`: on-site releases by medium for the newest filing year. The ECHO totals run about a year behind.
+
+The two release amounts are different measures. `total_release` is **on-site only**, from the TRI forms.
+`total_with_transfers` is **on-site plus off-site transfers**, from ECHO. Metals are mostly
+transferred off site, so the second can be thousands of times larger. Dioxins are in grams (`unit: g`).
+
+### Status and sales-signal columns in the CSV
+
+| Column | Meaning |
+|---|---|
+| `plant_status` | `closed`, `operating`, `conflicting` (TRI and the air permit disagree) or `unknown` |
+| `tri_closed`, `air_permit_status` | The two inputs to `plant_status` |
+| `tri_parent_duns`, `tri_foreign_parent_duns` | Parent company D&B numbers. Import as text to keep leading zeros. |
+| `equipment_capacities` | Design capacity per emissions unit, where reported (needs NEI bulk files) |
+| `inspections_5yr`, `last_inspection`, `formal_actions_5yr`, `penalties_5yr_usd` | EPA and state totals across statutes; blank means not reported |
+| `tri_total_lb_latest`, `tri_total_lb_latest_year`, `tri_total_lb_by_year` | Plant-wide TRI pounds, on-site plus off-site |
+| `tri_total_change_1yr_pct`, `tri_total_change_5yr_pct` | Change in that total; blank if the comparison year is missing |
 
 ## Useful Fields Identified
 
@@ -90,6 +117,9 @@ and/or NEI process CSVs (loose or inside `.zip`):
 Nothing is downloaded automatically.
 
 ## Real sample output (live API-only run)
+
+Captured before the status, DUNS and sales-signal fields were added, when every run made the
+per-form release requests and labelled dioxins in pounds.
 
 ```
 $ frs-pipeline pipeline "Nucor" --limit 2 --out nucor_live.json --csv nucor_live.csv
