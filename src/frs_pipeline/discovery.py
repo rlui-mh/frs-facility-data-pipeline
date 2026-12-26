@@ -1,6 +1,6 @@
 """Manufacturer -> plants lookup and plant enrichment pipeline.
 
-Workflow (mirrors the GTM "manufacturer -> plants" flow):
+Workflow:
 
 1. Search the manufacturer by name across open sources:
    * TRI standardized parent company (best precision for manufacturers, catches
@@ -20,10 +20,11 @@ import csv
 import json
 import re
 import logging
+from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .bulk import BulkIndex, clean
 from .client import EpaApiError, EpaClient
@@ -105,7 +106,17 @@ def _merge(plants: dict[str, Plant], plant: Plant, via: str) -> None:
         return
     if via not in existing.matched_via:
         existing.matched_via.append(via)
-    for attr in ("name", "address", "city", "state", "postal_code", "county", "epa_region", "tri_parent_company", "tri_parent_duns"):
+    for attr in (
+        "name",
+        "address",
+        "city",
+        "state",
+        "postal_code",
+        "county",
+        "epa_region",
+        "tri_parent_company",
+        "tri_parent_duns",
+    ):
         if getattr(existing, attr) in (None, "") and getattr(plant, attr) not in (None, ""):
             setattr(existing, attr, getattr(plant, attr))
     # A site can hold several TRI ids; it only counts as closed when all of them are.
@@ -177,12 +188,22 @@ def _plant_from_echo(row: dict[str, Any]) -> Plant | None:
     )
 
 
-
 # Trailing legal-entity words that stop a CONTAINING search from matching other spellings,
 # e.g. "Nucor Corporation" would miss "NUCOR CORP".
 _LEGAL_SUFFIXES = {
-    "inc", "incorporated", "corp", "corporation", "llc", "ltd", "limited",
-    "co", "company", "lp", "llp", "plc", "holdings",
+    "inc",
+    "incorporated",
+    "corp",
+    "corporation",
+    "llc",
+    "ltd",
+    "limited",
+    "co",
+    "company",
+    "lp",
+    "llp",
+    "plc",
+    "holdings",
 }
 
 
@@ -282,7 +303,13 @@ def search_manufacturer(
                 _merge(plants, plant, via)
     found = list(plants.values())
     found.sort(
-        key=lambda p: (bool(p.tri_closed), "tri_parent" not in p.matched_via, -len(p.matched_via), p.state or "", p.name or "")
+        key=lambda p: (
+            bool(p.tri_closed),
+            "tri_parent" not in p.matched_via,
+            -len(p.matched_via),
+            p.state or "",
+            p.name or "",
+        )
     )
     merged.plants = found
     return merged
@@ -364,7 +391,15 @@ def _search_one_name(
 
     # Plants TRI marks as closed go last. Otherwise TRI parent matches come first (highest
     # precision), then plants seen by several sources.
-    found.sort(key=lambda p: (bool(p.tri_closed), "tri_parent" not in p.matched_via, -len(p.matched_via), p.state or "", p.name or ""))
+    found.sort(
+        key=lambda p: (
+            bool(p.tri_closed),
+            "tri_parent" not in p.matched_via,
+            -len(p.matched_via),
+            p.state or "",
+            p.name or "",
+        )
+    )
     result.plants = found
     return result
 
@@ -379,7 +414,9 @@ def _programs(rows: list[dict[str, Any]]) -> list[Program]:
         if (acr, pid) in seen:
             continue
         seen.add((acr, pid))
-        out.append(Program(acronym=acr, program_id=pid, name=clean(r.get("primary_name")), state=clean(r.get("state_code"))))
+        out.append(
+            Program(acronym=acr, program_id=pid, name=clean(r.get("primary_name")), state=clean(r.get("state_code")))
+        )
     return out
 
 
@@ -407,7 +444,7 @@ def _naics_from_programs(client: EpaClient, programs: list[Program], notes: list
 
 def _dfr_naics(dfr: dict[str, Any]) -> list[str]:
     codes: list[str] = []
-    for src in ((dfr.get("NAICS") or {}).get("Sources") or []):
+    for src in (dfr.get("NAICS") or {}).get("Sources") or []:
         for c in src.get("NAICSCodes") or []:
             code = clean(c.get("NAICSCode"))
             if code and code not in codes:
@@ -476,7 +513,9 @@ def _dfr_chemical_totals(dfr: dict[str, Any]) -> tuple[str | None, dict[str, flo
     for c in tri.get("Chemicals") or []:
         amount = _f(c.get(f"{column}Pounds"))
         if c.get("ChemicalName") and amount is not None:
-            totals[_chem_key(c["ChemicalName"])] = amount
+            # A site with several TRI ids can list the same chemical more than once.
+            key = _chem_key(c["ChemicalName"])
+            totals[key] = totals.get(key, 0.0) + amount
     return str(years[column]), totals
 
 
@@ -524,7 +563,12 @@ def _tri_contacts_and_pollutants(
 
     pollutants: list[Pollutant] = []
     for f in latest_forms:
-        add(f.get("public_contact_person"), "TRI public contact", f.get("public_contact_phone"), f.get("public_contact_email"))
+        add(
+            f.get("public_contact_person"),
+            "TRI public contact",
+            f.get("public_contact_phone"),
+            f.get("public_contact_email"),
+        )
         add(
             f.get("technical_contact_person"),
             "TRI technical contact",

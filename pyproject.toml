@@ -3,17 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "frs-plant-data-pipeline"
+name = "frs-facility-data-pipeline"
 version = "0.1.0"
 description = "Manufacturer -> plants lookup and plant enrichment from open (no API key) EPA FRS / Envirofacts / TRI / ECHO / GHGRP data."
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
 
 [project.scripts]
 frs-pipeline = "frs_pipeline.cli:main"
@@ -27,3 +28,15 @@ markers = [
     "live: hits the live EPA APIs (skipped unless --live is passed)",
 ]
 addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# Pin the rule set so CI does not change when ruff changes its defaults.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true

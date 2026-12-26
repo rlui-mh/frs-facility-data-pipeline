@@ -118,7 +118,7 @@ def test_flat_row_has_key_columns(fake_client, bulk_dir):
 
 
 def test_cli_search_offline(fake_client, monkeypatch, capsys):
-    import frs_pipeline.cli as cli
+    from frs_pipeline import cli
 
     monkeypatch.setattr(cli, "EpaClient", lambda **kw: fake_client)
     assert main(["search", "Honda", "--limit", "3"]) == 0
@@ -281,8 +281,29 @@ def test_sales_signals_in_flat_row(fake_client, bulk_dir):
     assert row["equipment_capacities"]
 
 
+def test_dfr_chemical_totals_sum_duplicate_chemicals():
+    from frs_pipeline.discovery import _dfr_chemical_totals
+
+    dfr = {
+        "TRIReleases": {
+            "Header": [{"Year1": "2023", "Year2": "2024"}],
+            "Chemicals": [
+                {"ChemicalName": "Zinc compounds", "Year1Pounds": "1", "Year2Pounds": "100"},
+                {"ChemicalName": "ZINC COMPOUNDS", "Year1Pounds": "2", "Year2Pounds": "50.5"},
+                {"ChemicalName": "Lead", "Year1Pounds": "3", "Year2Pounds": "7"},
+                {"ChemicalName": "Copper", "Year2Pounds": ""},
+            ],
+        }
+    }
+    year, totals = _dfr_chemical_totals(dfr)
+    assert year == "2024"
+    assert totals == {"zinc compounds": 150.5, "lead": 7.0}
+
+
 def test_release_change_needs_the_exact_base_year():
-    e = EnrichedPlant(plant=Plant("1"), release_history=[ReleaseYear("2024", total_lb=5), ReleaseYear("2021", total_lb=9)])
+    e = EnrichedPlant(
+        plant=Plant("1"), release_history=[ReleaseYear("2024", total_lb=5), ReleaseYear("2021", total_lb=9)]
+    )
     assert e.release_change_pct(1) is None
 
 
@@ -314,7 +335,7 @@ def test_bulk_pipeline_fetches_programs_once(fake_client, bulk_dir):
 
 
 def test_cli_pipeline_csv_without_out(fake_client, monkeypatch, tmp_path, capsys):
-    import frs_pipeline.cli as cli
+    from frs_pipeline import cli
 
     monkeypatch.setattr(cli, "EpaClient", lambda **kw: fake_client)
     path = tmp_path / "x.csv"
@@ -346,7 +367,10 @@ def test_normalize_company_name_strips_legal_suffixes():
     assert normalize_company_name("Incorporated") == "Incorporated"
     assert normalize_company_name("Nucor") == "Nucor"
     assert company_search_terms("Nucor, Inc.") == ["Nucor"]
-    assert company_search_terms("SpaceX, Space Exploration Technologies") == ["SpaceX", "Space Exploration Technologies"]
+    assert company_search_terms("SpaceX, Space Exploration Technologies") == [
+        "SpaceX",
+        "Space Exploration Technologies",
+    ]
 
 
 def test_search_normalizes_suffix_and_merges_aliases(fake_client):
