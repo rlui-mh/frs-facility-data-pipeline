@@ -1,113 +1,84 @@
-# FRS Facility Data Pipeline
+<h1 align="center">FRS Facility Data Pipeline</h1>
 
-Manufacturer → plants lookup and plant enrichment built on **open, no-API-key EPA data**
-(Envirofacts FRS/TRI/GHGRP tables and ECHO REST services).
+<p align="center">Find a manufacturer's plants and enrich each one from open EPA data. No API key required.</p>
 
-The government-only Intergovernmental FRS API
-(`https://frsqueryprd-api.epa.gov/facilityiptqueryprd/swagger-ui/index.html`) is **not** used:
-it requires a NAAS `UserId`/`Password` issued only to federal, state, local, and tribal agencies.
+<p align="center">
+  <a href="https://github.com/rlui-mh/frs-facility-data-pipeline/actions/workflows/ci.yml"><img src="https://github.com/rlui-mh/frs-facility-data-pipeline/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license" /></a>
+  <img src="https://img.shields.io/badge/API%20key-not%20required-brightgreen" alt="No API key required" />
+</p>
 
-## Quickstart
+<p align="center">
+  <a href="#quick-start"><strong>Quick Start</strong></a> ·
+  <a href="#what-it-pulls">What It Pulls</a> ·
+  <a href="https://www.richardlui.dev/shits-and-gigs/spacex-findings">SpaceX Example</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
+  <a href="#architecture">Architecture</a>
+</p>
+
+Give `frs-pipeline` a company name and it returns that company's facilities, each enriched into one row of a
+46-column CSV (or JSON). It reads the open Envirofacts FRS, TRI and GHGRP tables and the ECHO REST services,
+which need no key or account.
+
+The government-only Intergovernmental FRS API is **not** used: it requires a NAAS `UserId`/`Password` issued
+only to federal, state, local and tribal agencies.
+
+## What you get
+
+- **One name in, plants out.** Search, dedupe, enrich and export in a single command.
+- **Batch lists.** Run a CSV or TXT file of company names. No CRM or HubSpot IDs needed.
+- **Aliases.** `"SpaceX,Space Exploration Technologies"` searches both names; trailing legal suffixes are stripped (`"Nucor Corporation"` is searched as `"Nucor"`).
+- **Joined on one key.** Every EPA program record is joined through the FRS `registry_id`.
+- **Disk cache.** `--cache-dir` reuses EPA responses for 24 hours.
+- **Open.** MIT licensed, Python 3.10+, one runtime dependency (`requests`).
+
+## Quick Start
 
 ```bash
+git clone https://github.com/rlui-mh/frs-facility-data-pipeline.git
 cd frs-facility-data-pipeline
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
-# 1. Find candidate plants for a manufacturer name
-frs-pipeline search "Nucor" --limit 25
-frs-pipeline search "Honda" --state AL --manufacturing-only --json
+# One company: search -> dedupe -> enrich the top 10 -> flat CSV
+frs-pipeline pipeline "Nucor" --limit 10 --csv out/nucor.csv
 
-# 2. Enrich specific FRS registry IDs
-frs-pipeline enrich 110057474193 --summary
-frs-pipeline enrich 110001138769 110057474193 --out plants.json
-
-# 3. End to end: search -> dedupe -> enrich top N -> export JSON (+ flat CSV)
-frs-pipeline pipeline "Nucor" --limit 5 --out out/nucor.json --csv out/nucor.csv
-
-# Optional offline enrichment from downloaded FRS / NEI bulk CSVs
-frs-pipeline pipeline "Nucor" --limit 5 --bulk-dir data/bulk --out out/nucor_bulk.json
+# A list of companies (CSV or TXT), reusing cached EPA responses for 24 hours
+frs-pipeline batch companies.csv --limit-per-company 5 --csv out/plants.csv --cache-dir .cache/epa
 ```
 
-## Batch: a list of company names
+For a CSV input, the company column is named `company`, `company_name` or `name`, or you pick it with
+`--name-col`. A TXT input has one company per line; blank lines and `#` comments are ignored. The combined
+batch CSV starts with a `query_company` column so you can join it back to your own spreadsheet. A company
+that fails is noted and the batch continues.
 
-No CRM or HubSpot IDs are needed. Give the pipeline a CSV or TXT file of company names.
-Trailing legal suffixes are stripped ("Nucor Corporation" is searched as "Nucor"), and a name
-can list comma-separated aliases ("SpaceX,Space Exploration Technologies").
+Other common runs:
 
 ```bash
-# companies.csv: a column named company / company_name / name, or use --name-col
-frs-pipeline batch companies.csv --limit-per-company 5 --csv out/plants.csv --out out/plants.json
-
-# companies.txt: one company per line; blank lines and # comments are ignored
-frs-pipeline batch companies.txt --csv out/plants.csv --cache-dir .cache/epa
+frs-pipeline search "Honda" --state AL --manufacturing-only --json   # candidate plants only
+frs-pipeline enrich 110057474193 --summary                          # enrich known registry_ids
+frs-pipeline pipeline "Nucor" --limit 5 --bulk-dir data/bulk         # add local FRS / NEI bulk files
 ```
 
-The combined CSV starts with a `query_company` column, so you can join it back to your own
-spreadsheet. A company that fails is noted and the batch continues. `--cache-dir` reuses EPA
-responses for 24 hours, and every command prints a short endpoint summary (requests, errors,
-cache hits, elapsed time); add `--log-json` for that summary as JSON.
+Every command prints a short endpoint summary (requests, errors, cache hits, elapsed time). Add
+`--log-json` to get that summary as one JSON line on stderr.
 
-Run tests (offline, recorded EPA fixtures):
+## Real Example: SpaceX
 
 ```bash
-pytest -q            # offline; the live test is skipped
-pytest -q --live     # also runs the live EPA test
+frs-pipeline pipeline "SpaceX,Space Exploration Technologies" --limit 10 --csv spacex.csv
 ```
 
-## How the Identifier & Three-Endpoint Matching Work
+- **90 unique SpaceX facility `registry_id`s** across the three search endpoints (`tri_parent=3`, `echo_name=93`, `frs_name=79`).
+- **Hawthorne HQ** (`110037380642`): 152,140 lb of total TRI releases in 2024 across 8 chemicals, 8 EPA program systems, 5 inspections in 5 years, and $40,000 in penalties.
+- **CIDCO Park, Cocoa, FL** (`110071286604`): 39,079 lb of total TRI releases in 2024 across 5 chemicals.
+- **Starlink Factory, Bastrop, TX** (`110071674427`): 7,956 lb of copper compounds in 2024.
 
-### How `registry_id` works
-Every EPA program (Air, Water, Hazardous Waste, TRI, Greenhouse Gas) assigns its own local ID to a site. The **FRS `registry_id`** (a 12-digit ID like `110057474193`) is the EPA's master join key that links all of those program records to one physical facility:
+The full write-up, including Starbase, Launch Complex 40, McGregor and the lesser-known Southern California
+sites, is at [richardlui.dev/shits-and-gigs/spacex-findings](https://www.richardlui.dev/shits-and-gigs/spacex-findings).
 
-- **Direct joins:** `frs_facility_site` (`registry_id`), `frs_program_facility` (`registry_id`), `tri_facility` (`epa_registry_id`), GHGRP `pub_dim_facility` (`frs_id`), and ECHO DFR (`p_id`).
-- **Two-hop joins:** Tables without `registry_id` bridge through a program ID:
-  - **NAICS:** `registry_id` → `frs_program_facility.pgm_sys_id` → `frs_naics.pgm_sys_id`
-  - **TRI forms & pollutants:** `registry_id` → `tri_facility.tri_facility_id` → `tri_reporting_form` (`doc_ctrl_num`, certifying official) → `tri_release_qty.doc_ctrl_num`
-  - **GHGRP emissions:** `registry_id` → `pub_dim_facility.facility_id` → `pub_facts_sector_ghg_emission.facility_id`
-
-### Combining three open endpoints, deduplicating, and ranking
-No single open EPA endpoint catches every plant: name searches miss subsidiaries with a different DBA, and TRI-only searches miss non-TRI sites. `frs-pipeline search` combines **three open endpoints**, deduplicates on `registry_id`, and ranks the results:
-
-1. **TRI parent company** (`tri_facility/standardized_parent_company/CONTAINING/<NAME>`) — highest precision; catches subsidiaries whose facility name doesn't contain the parent name.
-2. **ECHO facility name** (`echo_rest_services.get_facilities?p_fn=<NAME>`) — broad, fast cross-media search.
-3. **Envirofacts FRS name** (`frs_facility_site/primary_name/CONTAINING/<NAME>`) — broad primary-name substring search.
-
-**Ranking order:**
-1. **TRI parent matches first** — strongest signal that a site is an active industrial plant owned by the target manufacturer.
-2. **Multi-source matches next** — plants matched by 3 or 2 endpoints rank above single-source hits, filtering out noisy name collisions.
-3. **Optional trims:** `--manufacturing-only` (NAICS `31`–`33`) and `--state XX` drop non-manufacturing offices and depots.
-
-On a live `"Nucor"` run: `tri_parent=92`, `echo_name=305`, `frs_name=256` → **329 unique `registry_id`s**.
-
-Plants that TRI marks as closed are ranked last; `--exclude-closed` drops them. When a source has
-more matches than were read, the run prints a note: raise `--max-per-source` (default 500) to read more.
-
-### Requests per plant
-Enrichment takes about 7 requests per plant, because NAICS codes and release totals come from the one
-ECHO facility report. If that report lacks them, the pipeline falls back to one request per program
-id or TRI form. To always make those requests, use:
-
-- `--full-naics`: NAICS for every program id.
-- `--detailed-releases`: on-site releases by medium for the newest filing year. The ECHO totals run about a year behind.
-
-The two release amounts are different measures. `total_release` is **on-site only**, from the TRI forms.
-`total_with_transfers` is **on-site plus off-site transfers**, from ECHO. Metals are mostly
-transferred off site, so the second can be thousands of times larger. Dioxins are in grams (`unit: g`).
-
-### Status and sales-signal columns in the CSV
-
-| Column | Meaning |
-|---|---|
-| `plant_status` | `closed`, `operating`, `conflicting` (TRI and the air permit disagree) or `unknown` |
-| `tri_closed`, `air_permit_status` | The two inputs to `plant_status` |
-| `tri_parent_duns`, `tri_foreign_parent_duns` | Parent company D&B numbers. Import as text to keep leading zeros. |
-| `equipment_capacities` | Design capacity per emissions unit, where reported (needs NEI bulk files) |
-| `inspections_5yr`, `last_inspection`, `formal_actions_5yr`, `penalties_5yr_usd` | EPA and state totals across statutes; blank means not reported |
-| `tri_total_lb_latest`, `tri_total_lb_latest_year`, `tri_total_lb_by_year` | Plant-wide TRI pounds, on-site plus off-site |
-| `tri_total_change_1yr_pct`, `tri_total_change_5yr_pct` | Change in that total; blank if the comparison year is missing |
-
-## Useful Fields Identified
+## What It Pulls
 
 | Field | Why it's useful | Open source (no key) | Intergovernmental API (NAAS-only) |
 |---|---|---|---|
@@ -122,20 +93,94 @@ transferred off site, so the second can be thousands of times larger. Dioxins ar
 | **Facility Name, Address, Lat/Long, EPA Region** | Core plant identity, rooftop coordinates, and geographic dedupe. | Live (`frs_facility_site`, ECHO DFR `SpatialMetadata`) | `/QueryRegistry`, `/QueryRegistryGis` |
 | **Parent / Owner / Operator** | Connects subsidiary DBAs to the parent manufacturer and confirms active reporting (`latest_year`). | Live (`tri_facility`, GHGRP parent); Bulk (`<ST>_ORGANIZATION_FILE.CSV`) | `/QueryOrganization` |
 
-## Optional `--bulk-dir` mode
+### Status and sales-signal columns in the CSV
 
-Point `--bulk-dir` (or `FRS_BULK_DIR`) at a folder with free EPA "FRS state combined" downloads
-and/or NEI process CSVs (loose or inside `.zip`):
+| Column | Meaning |
+|---|---|
+| `plant_status` | `closed`, `operating`, `conflicting` (TRI and the air permit disagree) or `unknown` |
+| `tri_closed`, `air_permit_status` | The two inputs to `plant_status` |
+| `tri_parent_duns`, `tri_foreign_parent_duns` | Parent company D&B numbers. Import as text to keep leading zeros. |
+| `equipment_capacities` | Design capacity per emissions unit, where reported (needs NEI bulk files) |
+| `inspections_5yr`, `last_inspection`, `formal_actions_5yr`, `penalties_5yr_usd` | EPA and state totals across statutes; blank means not reported |
+| `tri_total_lb_latest`, `tri_total_lb_latest_year`, `tri_total_lb_by_year` | Plant-wide TRI pounds, on-site plus off-site |
+| `tri_total_change_1yr_pct`, `tri_total_change_5yr_pct` | Change in that total; blank if the comparison year is missing |
 
-- `<ST>_ORGANIZATION_FILE.CSV` – OWNER / OPERATOR / PARENT COMPANY affiliations
-- `<ST>_CONTACT_FILE.CSV` – regulatory contacts (name, title, phone, email)
-- `<ST>_FACILITY_FILE.CSV` – `LATITUDE83` / `LONGITUDE83`
-- `<ST>_SUPP_INTEREST_FILE.CSV` – supplemental program links
-- NEI process CSVs (e.g. `emis_sum_proc_*.csv`) – emissions units (equipment signals)
+## Architecture
+
+### How `registry_id` works
+
+Every EPA program (Air, Water, Hazardous Waste, TRI, Greenhouse Gas) assigns its own local ID to a site. The
+**FRS `registry_id`** (a 12-digit ID like `110057474193`) is the EPA's master join key that links all of those
+program records to one physical facility:
+
+- **Direct joins:** `frs_facility_site` (`registry_id`), `frs_program_facility` (`registry_id`), `tri_facility` (`epa_registry_id`), GHGRP `pub_dim_facility` (`frs_id`), and ECHO DFR (`p_id`).
+- **Two-hop joins:** Tables without `registry_id` bridge through a program ID:
+  - **NAICS:** `registry_id` → `frs_program_facility.pgm_sys_id` → `frs_naics.pgm_sys_id`
+  - **TRI forms & pollutants:** `registry_id` → `tri_facility.tri_facility_id` → `tri_reporting_form` (`doc_ctrl_num`, certifying official) → `tri_release_qty.doc_ctrl_num`
+  - **GHGRP emissions:** `registry_id` → `pub_dim_facility.facility_id` → `pub_facts_sector_ghg_emission.facility_id`
+
+### Combining three open endpoints, deduplicating, and ranking
+
+No single open EPA endpoint catches every plant: name searches miss subsidiaries with a different DBA, and
+TRI-only searches miss non-TRI sites. `frs-pipeline search` combines **three open endpoints**, deduplicates on
+`registry_id`, and ranks the results:
+
+1. **TRI parent company** (`tri_facility/standardized_parent_company/CONTAINING/<NAME>`): highest precision; catches subsidiaries whose facility name doesn't contain the parent name.
+2. **ECHO facility name** (`echo_rest_services.get_facilities?p_fn=<NAME>`): broad, fast cross-media search.
+3. **Envirofacts FRS name** (`frs_facility_site/primary_name/CONTAINING/<NAME>`): broad primary-name substring search.
+
+A fourth source, `tri_name` (TRI facility name), is available through `--sources` but is off by default.
+
+**Ranking order:**
+
+1. **TRI parent matches first.** Strongest signal that a site is an active industrial plant owned by the target manufacturer.
+2. **Multi-source matches next.** Plants matched by 3 or 2 endpoints rank above single-source hits, filtering out noisy name collisions.
+3. **Optional trims:** `--manufacturing-only` drops candidates whose known NAICS are outside `31`–`33`, and `--state XX` keeps one state.
+
+On a live `"Nucor"` run: `tri_parent=92`, `echo_name=305`, `frs_name=256` → **329 unique `registry_id`s**.
+
+Plants that TRI marks as closed are ranked last; `--exclude-closed` drops them. When a source has more
+matches than were read, the run prints a note: raise `--max-per-source` (default 500) to read more.
+
+### Requests per plant
+
+Enrichment takes about 7 requests per plant, because NAICS codes and release totals come from the one ECHO
+facility report. If that report lacks them, the pipeline falls back to one request per program id or TRI form.
+To always make those requests, use:
+
+- `--full-naics`: NAICS for every program id.
+- `--detailed-releases`: on-site releases by medium for the newest filing year. The ECHO totals run about a year behind.
+
+The two release amounts are different measures. `total_release` is **on-site only**, from the TRI forms.
+`total_with_transfers` is **on-site plus off-site transfers**, from ECHO. Metals are mostly transferred off
+site, so the second can be thousands of times larger. Dioxins are in grams (`unit: g`).
+
+### Optional `--bulk-dir` mode
+
+Point `--bulk-dir` (or `FRS_BULK_DIR`) at a folder with free EPA "FRS state combined" downloads and/or NEI
+process CSVs (loose or inside `.zip`):
+
+- `<ST>_ORGANIZATION_FILE.CSV`: OWNER / OPERATOR / PARENT COMPANY affiliations
+- `<ST>_CONTACT_FILE.CSV`: regulatory contacts (name, title, phone, email)
+- `<ST>_FACILITY_FILE.CSV`: `LATITUDE83` / `LONGITUDE83`
+- `<ST>_SUPP_INTEREST_FILE.CSV`: supplemental program links
+- NEI process CSVs (e.g. `emis_sum_proc_*.csv`): emissions units (equipment signals)
 
 Nothing is downloaded automatically.
 
-## Real sample output (live API-only run)
+### Layout
+
+```
+src/frs_pipeline/client.py     HTTP client for Envirofacts + ECHO (15 s timeout, retries, throttling, optional cache)
+src/frs_pipeline/discovery.py  manufacturer search, dedupe, enrichment, batch runs, export
+src/frs_pipeline/bulk.py       optional local FRS / NEI bulk CSV index
+src/frs_pipeline/models.py     dataclasses
+src/frs_pipeline/cli.py        search / enrich / pipeline / batch commands
+tests/                         offline tests with recorded EPA fixtures
+```
+
+<details>
+<summary>Sample output (live API-only Nucor run)</summary>
 
 Captured before the status, DUNS and sales-signal fields were added, when every run made the
 per-form release requests and labelled dioxins in pounds.
@@ -168,13 +213,60 @@ Unique candidate registry_ids: 329; enriched: 2; HTTP requests: 53
   ICIS-Air universe: Major Emissions
 ```
 
-## Layout
+</details>
+
+## CLI Reference
 
 ```
-src/frs_pipeline/client.py     HTTP client for Envirofacts + ECHO (15 s timeout, retries, throttling)
-src/frs_pipeline/discovery.py  manufacturer search, dedupe, enrichment, export
-src/frs_pipeline/bulk.py       optional local FRS / NEI bulk CSV index
-src/frs_pipeline/models.py     dataclasses
-src/frs_pipeline/cli.py        search / enrich / pipeline / batch commands
-tests/                         offline tests with recorded EPA fixtures
+frs-pipeline [-v] [--timeout SECONDS] [--retries N] [--min-interval SECONDS] {search,enrich,pipeline,batch} ...
 ```
+
+| Command | What it does |
+|---|---|
+| `search <name>` | Find candidate plants for a manufacturer name. |
+| `enrich <registry_id> [...]` | Enrich one or more known FRS `registry_id`s. |
+| `pipeline <name>` | Search a manufacturer, dedupe plants, enrich the top N and export. |
+| `batch <input_file>` | Run `pipeline` for every company name in a `.csv` or `.txt` file. |
+
+| Flag | Commands | Meaning |
+|---|---|---|
+| `--limit N` | `search`, `pipeline` | `search`: rows to display (default 25, 0 = all). `pipeline`: plants to enrich (default 5). |
+| `--limit-per-company N` | `batch` | Plants to enrich per company (default 5). |
+| `--name-col COL` | `batch` | CSV column holding company names (default: `company`/`company_name`/`name` or first column). |
+| `--sources LIST` | `search`, `pipeline`, `batch` | Comma list from `tri_parent,tri_name,echo_name,frs_name` (default `tri_parent,echo_name,frs_name`). |
+| `--state XX` | `search`, `pipeline`, `batch` | Filter candidates by 2-letter state. |
+| `--manufacturing-only` | `search`, `pipeline`, `batch` | Drop candidates whose known NAICS are outside 31–33. |
+| `--exclude-closed` | `search`, `pipeline`, `batch` | Drop plants TRI marks as closed (default: rank them last). |
+| `--max-per-source N` | `search`, `pipeline`, `batch` | Rows to read from each search source (default 500). |
+| `--bulk-dir DIR` | `enrich`, `pipeline`, `batch` | Directory with FRS state bulk CSVs / NEI process CSVs (or `FRS_BULK_DIR`). |
+| `--no-releases` | `enrich`, `pipeline`, `batch` | Never request individual TRI forms' release quantities. |
+| `--detailed-releases` | `enrich`, `pipeline`, `batch` | Request on-site releases by medium, one call per chemical (default: only if ECHO has no totals). |
+| `--full-naics` | `enrich`, `pipeline`, `batch` | Look up NAICS for every program id (default: only if ECHO has no NAICS). |
+| `--out PATH` | all | Write output (`.json`, or `.csv` for `enrich`, `pipeline`, `batch`). |
+| `--csv PATH` | `pipeline`, `batch` | Write a flat CSV (with or without `--out`). Batch CSVs start with `query_company`. |
+| `--json` | all | `search`, `pipeline`, `batch`: also print full JSON. `enrich`: print full JSON (the default unless `--summary`). |
+| `--summary` | `enrich` | Print a short human summary. |
+| `--cache-dir DIR` | all | Cache EPA JSON responses in this directory for 24 hours (default: no cache). |
+| `--log-json` | all | Print endpoint stats as one JSON line on stderr. |
+
+Global options: `-v`/`--verbose`, `--timeout` (seconds, max 15, default 15), `--retries` (default 2) and
+`--min-interval` (minimum seconds between HTTP requests, default 0.25).
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest -q                      # offline, recorded EPA fixtures; the live test is skipped
+pytest -q --live               # also runs the live EPA smoke test
+ruff check src tests
+ruff format --check src tests
+mypy src
+pip install pip-audit && pip-audit
+```
+
+CI runs the offline tests, `ruff` lint and format checks, and `mypy` on Python 3.10 and 3.12, plus
+`pip-audit`, on every pull request. Contribution rules are in [AGENTS.md](./AGENTS.md).
+
+## License
+
+[MIT](./LICENSE)
