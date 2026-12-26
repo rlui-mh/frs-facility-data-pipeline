@@ -4,7 +4,7 @@ These rules apply to every contributor, human or agent.
 
 ## Before changing code
 - Read this file and the README first.
-- Keep the pipeline usable with only a company name: no CRM, HubSpot, or API-key dependencies.
+- Keep the pipeline usable with only a company name: no CRM ID or API-key dependencies.
 
 ## Branches and commits
 - Branch from `main`. Name branches after the commit type: `feat/<scope>-<short-thing>`, `fix/<scope>-<short-thing>`, `chore/<scope>-<short-thing>`.
