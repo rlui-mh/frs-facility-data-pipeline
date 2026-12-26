@@ -331,3 +331,129 @@ def test_live_enrich_honda_alabama():
     assert e.program_record_count > 10
     assert e.tri_facility_id == "35096HNDMF1800H"
     assert e.tri_latest_year is not None
+
+
+def test_normalize_company_name_strips_legal_suffixes():
+    from frs_pipeline.discovery import company_search_terms, normalize_company_name
+
+    assert normalize_company_name("Nucor Corporation") == "Nucor"
+    assert normalize_company_name("Nucor Corp.") == "Nucor"
+    assert normalize_company_name("Honda Motor Co., Ltd.") == "Honda Motor"
+    assert normalize_company_name("Space Exploration Technologies Corp") == "Space Exploration Technologies"
+    assert normalize_company_name("Acme Holdings LLC") == "Acme"
+    assert normalize_company_name("Acme L.L.C.") == "Acme"
+    assert normalize_company_name("  Tesla, Inc. ") == "Tesla"
+    assert normalize_company_name("Incorporated") == "Incorporated"
+    assert normalize_company_name("Nucor") == "Nucor"
+    assert company_search_terms("Nucor, Inc.") == ["Nucor"]
+    assert company_search_terms("SpaceX, Space Exploration Technologies") == ["SpaceX", "Space Exploration Technologies"]
+
+
+def test_search_normalizes_suffix_and_merges_aliases(fake_client):
+    plain = search_manufacturer(fake_client, "Honda")
+    corp = search_manufacturer(fake_client, "Honda Motor Co., Inc.")
+    # "Honda Motor Co., Inc." normalizes to "Honda Motor", which the fake TRI parent fixture does not key on,
+    # so compare the normalization itself and alias merging separately.
+    assert corp.query == "Honda Motor Co., Inc."
+    assert any("searched as 'Honda Motor'" in n for n in corp.notes)
+
+    calls_before = len(fake_client.calls)
+    merged = search_manufacturer(fake_client, "Honda,Nucor")
+    ids = [p.registry_id for p in merged.plants]
+    assert len(ids) == len(set(ids)), "aliases must be deduplicated by registry_id"
+    nucor = search_manufacturer(fake_client, "Nucor", sources=["tri_parent"])
+    assert {p.registry_id for p in plain.plants} <= set(ids)
+    assert len(fake_client.calls) > calls_before
+    open_plants = [p for p in merged.plants if not p.tri_closed]
+    tri_parent_positions = [i for i, p in enumerate(open_plants) if "tri_parent" in p.matched_via]
+    assert tri_parent_positions == list(range(len(tri_parent_positions))), "TRI parent matches still rank first"
+    assert merged.source_counts["tri_parent"] >= plain.source_counts["tri_parent"]
+    assert nucor.plants
+
+
+def test_batch_reads_csv_and_txt(tmp_path):
+    from frs_pipeline.discovery import read_company_list
+
+    csv_path = tmp_path / "companies.csv"
+    csv_path.write_text("id,Company Name\n1,Honda\n2,Nucor\n3,honda\n4,\n", encoding="utf-8")
+    assert read_company_list(csv_path) == ["Honda", "Nucor"]
+    csv2 = tmp_path / "other.csv"
+    csv2.write_text("Account,Owner\nHonda,x\nNucor,y\n", encoding="utf-8")
+    assert read_company_list(csv2) == ["Honda", "Nucor"]
+    assert read_company_list(csv2, "Owner") == ["x", "y"]
+    txt = tmp_path / "companies.txt"
+    txt.write_text("# comment\nHonda\n\nNucor\n", encoding="utf-8")
+    assert read_company_list(txt) == ["Honda", "Nucor"]
+
+
+def test_cli_batch_csv_and_txt_write_query_company(fake_client, monkeypatch, tmp_path, capsys):
+    import frs_pipeline.cli as cli
+
+    monkeypatch.setattr(cli, "EpaClient", lambda **kw: fake_client)
+    src = tmp_path / "companies.csv"
+    src.write_text("company\nHonda\nNucor\n", encoding="utf-8")
+    out = tmp_path / "plants.csv"
+    assert main(["batch", str(src), "--limit-per-company", "1", "--csv", str(out)]) == 0
+    rows = list(csv.DictReader(out.open()))
+    assert list(rows[0].keys())[0] == "query_company"
+    assert [r["query_company"] for r in rows] == ["Honda", "Nucor"]
+
+    txt = tmp_path / "companies.txt"
+    txt.write_text("Honda\n# skip\n\nNucor\n", encoding="utf-8")
+    js = tmp_path / "plants.json"
+    assert main(["batch", str(txt), "--limit-per-company", "1", "--out", str(js)]) == 0
+    payload = json.loads(js.read_text())
+    assert [c["query_company"] for c in payload["companies"]] == ["Honda", "Nucor"]
+
+
+def test_cli_batch_continues_past_company_errors(fake_client, monkeypatch, tmp_path, capsys):
+    import frs_pipeline.cli as cli
+    import frs_pipeline.discovery as discovery
+
+    monkeypatch.setattr(cli, "EpaClient", lambda **kw: fake_client)
+    real = discovery.run_pipeline
+
+    def flaky(client, name, **kw):
+        if name == "Broken":
+            raise RuntimeError("boom")
+        return real(client, name, **kw)
+
+    monkeypatch.setattr(discovery, "run_pipeline", flaky)
+    src = tmp_path / "companies.txt"
+    src.write_text("Honda\nBroken\nNucor\n", encoding="utf-8")
+    out = tmp_path / "plants.csv"
+    assert main(["batch", str(src), "--limit-per-company", "1", "--csv", str(out)]) == 0
+    rows = list(csv.DictReader(out.open()))
+    assert [r["query_company"] for r in rows] == ["Honda", "Nucor"]
+    assert "Broken: error: RuntimeError: boom" in capsys.readouterr().out
+
+
+def test_client_disk_cache_hit_miss_and_stats(tmp_path):
+    class Session:
+        headers: dict = {}
+
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, params=None, timeout=None):
+            self.calls += 1
+            return _Resp(200, [{"registry_id": HONDA_AL}])
+
+    s = Session()
+    cache = tmp_path / "cache"
+    c = EpaClient(min_interval=0, session=s, cache_dir=cache)
+    first = c.get_facility_site(HONDA_AL)
+    second = c.get_facility_site(HONDA_AL)
+    assert first == second == {"registry_id": HONDA_AL}
+    assert s.calls == 1
+    stats = c.stats()
+    assert stats["requests"] == 1
+    assert stats["cache_hits"] == 1
+    assert stats["errors"] == 0
+    assert stats["endpoints"]["efservice/frs_facility_site"]["cache_hits"] == 1
+    assert len(list(cache.glob("*.json"))) == 1
+
+    expired = EpaClient(min_interval=0, session=s, cache_dir=cache, cache_ttl_seconds=0)
+    expired.get_facility_site(HONDA_AL)
+    assert s.calls == 2
+    assert expired.stats()["cache_hits"] == 0

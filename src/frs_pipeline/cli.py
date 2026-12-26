@@ -6,16 +6,52 @@ import argparse
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 from dataclasses import asdict
 
 from .client import EpaClient
-from .discovery import SEARCH_SOURCES, enrich_plant, export, run_pipeline, search_manufacturer
+from .discovery import (
+    SEARCH_SOURCES,
+    batch_to_dict,
+    enrich_plant,
+    export,
+    export_batch_csv,
+    read_company_list,
+    run_batch,
+    run_pipeline,
+    search_manufacturer,
+)
 from .bulk import BulkIndex
 
 
 def _client(args: argparse.Namespace) -> EpaClient:
-    return EpaClient(timeout=args.timeout, retries=args.retries, min_interval=args.min_interval)
+    return EpaClient(
+        timeout=args.timeout,
+        retries=args.retries,
+        min_interval=args.min_interval,
+        cache_dir=getattr(args, "cache_dir", None),
+    )
+
+
+def _print_stats(client: EpaClient, args: argparse.Namespace) -> None:
+    stats_fn = getattr(client, "stats", None)
+    if stats_fn is None:
+        return
+    stats = stats_fn()
+    if getattr(args, "log_json", False):
+        print(json.dumps({"endpoint_stats": stats}, default=str), file=sys.stderr)
+        return
+    line = (
+        f"HTTP requests: {stats['requests']}; errors: {stats['errors']}; "
+        f"cache hits: {stats['cache_hits']}; elapsed: {stats['elapsed_seconds']}s"
+    )
+    per = ", ".join(
+        f"{name}={row['requests']}" + (f"/{int(row['errors'])} err" if row["errors"] else "")
+        for name, row in stats["endpoints"].items()
+        if row["requests"] or row["errors"]
+    )
+    print(line + (f" ({per})" if per else ""))
 
 
 def _print_json(obj: object) -> None:
@@ -35,13 +71,13 @@ def cmd_search(args: argparse.Namespace) -> int:
     )
     plants = m.plants[: args.limit] if args.limit else m.plants
     if args.out:
-        from pathlib import Path
-
+        
         Path(args.out).write_text(
             json.dumps({**asdict(m), "plants": [asdict(p) for p in plants]}, indent=2), encoding="utf-8"
         )
     if args.json:
         _print_json({**asdict(m), "plants": [asdict(p) for p in plants]})
+        _print_stats(client, args)
         return 0
     print(f"Manufacturer query: {m.query}")
     print("Source hits: " + ", ".join(f"{k}={v}" for k, v in m.source_counts.items()))
@@ -53,6 +89,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         parent = f" | TRI parent: {p.tri_parent_company}" if p.tri_parent_company else ""
         closed = " | CLOSED (TRI)" if p.tri_closed else ""
         print(f"  {p.registry_id}  {p.name or ''}  [{loc}]  via={'+'.join(p.matched_via)}{parent}{closed}")
+    _print_stats(client, args)
     return 0
 
 
@@ -80,6 +117,7 @@ def cmd_enrich(args: argparse.Namespace) -> int:
         else:
             for e in out:
                 _print_summary(e)
+    _print_stats(client, args)
     return 0
 
 
@@ -153,8 +191,64 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         print(f"wrote {path}")
     if args.json:
         _print_json({"manufacturer": m.query, "source_counts": m.source_counts, "plants": [e.to_dict() for e in enriched]})
+    _print_stats(client, args)
     return 0
 
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    try:
+        companies = read_company_list(args.input_file, args.name_col)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not companies:
+        print(f"error: no company names found in {args.input_file}", file=sys.stderr)
+        return 2
+    client = _client(args)
+    bulk_dir = args.bulk_dir or os.environ.get("FRS_BULK_DIR")
+    results = run_batch(
+        client,
+        companies,
+        limit_per_company=args.limit_per_company,
+        sources=args.sources.split(","),
+        state=args.state,
+        manufacturing_only=args.manufacturing_only,
+        bulk_dir=bulk_dir,
+        with_releases=not args.no_releases,
+        max_per_source=args.max_per_source,
+        exclude_closed=args.exclude_closed,
+        with_naics_lookup=args.full_naics or None,
+        detailed_releases=args.detailed_releases,
+    )
+    written = []
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(batch_to_dict(results), indent=2, default=str), encoding="utf-8")
+        written.append(out)
+    if args.csv:
+        written.append(export_batch_csv(args.csv, results))
+    total = 0
+    failed = 0
+    print(f"Companies: {len(results)}")
+    for entry in results:
+        if entry["error"]:
+            failed += 1
+            print(f"  {entry['query_company']}: error: {entry['error']}")
+            continue
+        m = entry["manufacturer"]
+        total += len(entry["plants"])
+        print(f"  {entry['query_company']}: {len(m.plants)} candidates, {len(entry['plants'])} enriched")
+        for n in m.notes:
+            print(f"    note: {n}")
+    print(f"Enriched plants written: {total}; companies failed: {failed}")
+    for path in written:
+        print(f"wrote {path}")
+    if args.json:
+        _print_json(batch_to_dict(results))
+    _print_stats(client, args)
+    return 1 if failed and failed == len(results) else 0
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="frs-pipeline", description="Manufacturer -> plants lookup and enrichment from open EPA data.")
@@ -211,6 +305,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="also print full JSON")
     add_search_opts(p)
     p.set_defaults(func=cmd_pipeline)
+
+    b = sub.add_parser("batch", help="run the pipeline for every company name in a CSV or TXT file")
+    b.add_argument("input_file", help=".csv with a company-name column, or .txt with one company per line")
+    b.add_argument("--name-col", help="CSV column holding company names (default: company/company_name/name or first column)")
+    b.add_argument("--limit-per-company", type=int, default=5, help="plants to enrich per company (default 5)")
+    b.add_argument("--bulk-dir", help="directory with FRS state bulk CSVs / NEI process CSVs")
+    add_enrich_opts(b)
+    b.add_argument("--out", help="write combined JSON")
+    b.add_argument("--csv", help="write a combined flat CSV with query_company as the first column")
+    b.add_argument("--json", action="store_true", help="also print full JSON")
+    add_search_opts(b)
+    b.set_defaults(func=cmd_batch)
+
+    for sp in (s, e, p, b):
+        sp.add_argument("--cache-dir", help="cache EPA JSON responses in this directory (default: no cache)")
+        sp.add_argument("--log-json", action="store_true", help="print endpoint stats as one JSON line on stderr")
     return parser
 
 
