@@ -17,6 +17,10 @@
   <a href="#architecture">Architecture</a>
 </p>
 
+<p align="center">
+  <img src="./docs/pipeline-flowchart.png" alt="From Company Name to Facility Data: The EPA FRS Pipeline — Discover, Dedupe &amp; Rank, Enrich, Output" width="100%" />
+</p>
+
 Give `frs-pipeline` a company name and it returns that company's facilities, each enriched into one row of a
 46-column CSV (or JSON). It reads the open Envirofacts FRS, TRI and GHGRP tables and the ECHO REST services,
 which need no key or account.
