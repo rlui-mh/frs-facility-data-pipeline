@@ -278,7 +278,7 @@ def search_manufacturer(
             merged.source_counts[src] = merged.source_counts.get(src, 0) + count
         merged.notes.extend(f"{term}: {n}" for n in part.notes)
         for plant in part.plants:
-            for via in plant.matched_via:
+            for via in plant.matched_via or ["alias"]:
                 _merge(plants, plant, via)
     found = list(plants.values())
     found.sort(

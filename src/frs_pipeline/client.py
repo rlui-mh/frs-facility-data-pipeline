@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -130,7 +131,7 @@ class EpaClient:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_suffix(f".tmp.{os.getpid()}.{time.monotonic_ns()}")
             tmp.write_text(json.dumps({"stored_at": time.time(), "payload": payload}), encoding="utf-8")
             tmp.replace(path)
         except (OSError, TypeError, ValueError) as exc:
