@@ -29,6 +29,25 @@ frs-pipeline pipeline "Nucor" --limit 5 --out out/nucor.json --csv out/nucor.csv
 frs-pipeline pipeline "Nucor" --limit 5 --bulk-dir data/bulk --out out/nucor_bulk.json
 ```
 
+## Batch: a list of company names
+
+No CRM or HubSpot IDs are needed. Give the pipeline a CSV or TXT file of company names.
+Trailing legal suffixes are stripped ("Nucor Corporation" is searched as "Nucor"), and a name
+can list comma-separated aliases ("SpaceX,Space Exploration Technologies").
+
+```bash
+# companies.csv: a column named company / company_name / name, or use --name-col
+frs-pipeline batch companies.csv --limit-per-company 5 --csv out/plants.csv --out out/plants.json
+
+# companies.txt: one company per line; blank lines and # comments are ignored
+frs-pipeline batch companies.txt --csv out/plants.csv --cache-dir .cache/epa
+```
+
+The combined CSV starts with a `query_company` column, so you can join it back to your own
+spreadsheet. A company that fails is noted and the batch continues. `--cache-dir` reuses EPA
+responses for 24 hours, and every command prints a short endpoint summary (requests, errors,
+cache hits, elapsed time); add `--log-json` for that summary as JSON.
+
 Run tests (offline, recorded EPA fixtures):
 
 ```bash
@@ -156,6 +175,6 @@ src/frs_pipeline/client.py     HTTP client for Envirofacts + ECHO (15 s timeout,
 src/frs_pipeline/discovery.py  manufacturer search, dedupe, enrichment, export
 src/frs_pipeline/bulk.py       optional local FRS / NEI bulk CSV index
 src/frs_pipeline/models.py     dataclasses
-src/frs_pipeline/cli.py        search / enrich / pipeline commands
+src/frs_pipeline/cli.py        search / enrich / pipeline / batch commands
 tests/                         offline tests with recorded EPA fixtures
 ```

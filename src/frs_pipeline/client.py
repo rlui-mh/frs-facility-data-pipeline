@@ -15,8 +15,11 @@ transient errors, and a minimum interval between requests (politeness).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -50,6 +53,8 @@ class EpaClient:
         min_interval: float = 0.25,
         backoff: float = 1.0,
         session: requests.Session | None = None,
+        cache_dir: str | Path | None = None,
+        cache_ttl_seconds: int = 86400,
     ) -> None:
         if timeout <= 0 or timeout > 15:
             # Project rule: strict <= 15 s timeout on every HTTP call.
@@ -62,6 +67,12 @@ class EpaClient:
         self.session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
         self._last_request = 0.0
         self.request_count = 0
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.cache_ttl_seconds = max(0, cache_ttl_seconds)
+        self.error_count = 0
+        self.cache_hits = 0
+        self._endpoints: dict[str, dict[str, float]] = {}
+        self._started = time.monotonic()
 
     # ------------------------------------------------------------------ transport
     def _throttle(self) -> None:
@@ -69,15 +80,90 @@ class EpaClient:
         if wait > 0:
             time.sleep(wait)
 
+    # ------------------------------------------------------------------ stats and cache
+    @staticmethod
+    def endpoint_name(url: str) -> str:
+        """Short endpoint label, e.g. ``efservice/tri_facility`` or ``dfr_rest_services.get_dfr``."""
+        if url.startswith(ENVIROFACTS):
+            return "efservice/" + url[len(ENVIROFACTS) :].split("/", 1)[0]
+        return url.rstrip("/").rsplit("/", 1)[-1]
+
+    def _count(self, endpoint: str, key: str, amount: float = 1) -> None:
+        row = self._endpoints.setdefault(
+            endpoint, {"requests": 0, "errors": 0, "cache_hits": 0, "elapsed_seconds": 0.0}
+        )
+        row[key] += amount
+
+    def stats(self) -> dict[str, Any]:
+        """Per-endpoint request, error and cache-hit counts plus elapsed seconds."""
+        endpoints = {
+            name: {**row, "elapsed_seconds": round(row["elapsed_seconds"], 3)}
+            for name, row in sorted(self._endpoints.items())
+        }
+        return {
+            "requests": self.request_count,
+            "errors": self.error_count,
+            "cache_hits": self.cache_hits,
+            "elapsed_seconds": round(time.monotonic() - self._started, 3),
+            "endpoints": endpoints,
+        }
+
+    def _cache_path(self, url: str, params: dict[str, Any] | None) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        key = json.dumps({"url": url, "params": sorted((params or {}).items())}, sort_keys=True, default=str)
+        return self.cache_dir / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+    def _cache_read(self, path: Path | None) -> tuple[bool, Any]:
+        if path is None or not path.is_file():
+            return False, None
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            if time.time() - float(entry["stored_at"]) > self.cache_ttl_seconds:
+                return False, None
+            return True, entry["payload"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False, None
+
+    def _cache_write(self, path: Path | None, payload: Any) -> None:
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"stored_at": time.time(), "payload": payload}), encoding="utf-8")
+            tmp.replace(path)
+        except (OSError, TypeError, ValueError) as exc:
+            log.debug("could not write cache file %s: %s", path, exc)
+
     def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        endpoint = self.endpoint_name(url)
+        started = time.monotonic()
+        try:
+            path = self._cache_path(url, params)
+            hit, payload = self._cache_read(path)
+            if hit:
+                self.cache_hits += 1
+                self._count(endpoint, "cache_hits")
+                return payload
+            data = self._fetch_json(url, params, endpoint)
+            self._cache_write(path, data)
+            return data
+        finally:
+            self._count(endpoint, "elapsed_seconds", time.monotonic() - started)
+
+    def _fetch_json(self, url: str, params: dict[str, Any] | None, endpoint: str) -> Any:
         last_err: Exception | None = None
         for attempt in range(self.retries + 1):
             self._throttle()
             try:
                 self.request_count += 1
+                self._count(endpoint, "requests")
                 resp = self.session.get(url, params=params, timeout=self.timeout)
                 self._last_request = time.monotonic()
                 if resp.status_code in RETRY_STATUSES:
+                    self.error_count += 1
+                    self._count(endpoint, "errors")
                     last_err = EpaApiError(f"HTTP {resp.status_code} from {resp.url}")
                     log.debug("transient %s (attempt %s)", last_err, attempt + 1)
                 elif resp.status_code == 404:
@@ -88,8 +174,12 @@ class EpaClient:
                     try:
                         return resp.json()
                     except ValueError as exc:
+                        self.error_count += 1
+                        self._count(endpoint, "errors")
                         raise EpaApiError(f"Non-JSON response from {resp.url}: {resp.text[:200]}") from exc
             except requests.HTTPError as exc:
+                self.error_count += 1
+                self._count(endpoint, "errors")
                 raise EpaApiError(str(exc)) from exc
             except (
                 requests.Timeout,
@@ -98,9 +188,13 @@ class EpaClient:
                 requests.exceptions.ContentDecodingError,
             ) as exc:
                 self._last_request = time.monotonic()
+                self.error_count += 1
+                self._count(endpoint, "errors")
                 last_err = exc
                 log.debug("network error %s (attempt %s)", exc, attempt + 1)
             except requests.RequestException as exc:
+                self.error_count += 1
+                self._count(endpoint, "errors")
                 raise EpaApiError(str(exc)) from exc
             if attempt < self.retries:
                 time.sleep(self.backoff * (2**attempt))

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import logging
 from dataclasses import asdict
 from datetime import datetime
@@ -133,7 +134,7 @@ def _plant_from_tri(row: dict[str, Any]) -> Plant | None:
         postal_code=clean(row.get("zip_code")),
         county=clean(row.get("county_name")),
         epa_region=clean(row.get("region")),
-        tri_facility_ids=[clean(row.get("tri_facility_id"))] if clean(row.get("tri_facility_id")) else [],
+        tri_facility_ids=[tri_id] if (tri_id := clean(row.get("tri_facility_id"))) else [],
         tri_parent_company=clean(row.get("standardized_parent_company")) or clean(row.get("parent_co_name")),
         tri_parent_duns=_duns(row.get("parent_co_db_num")),
         tri_closed=_tri_closed(row),
@@ -176,6 +177,59 @@ def _plant_from_echo(row: dict[str, Any]) -> Plant | None:
     )
 
 
+
+# Trailing legal-entity words that stop a CONTAINING search from matching other spellings,
+# e.g. "Nucor Corporation" would miss "NUCOR CORP".
+_LEGAL_SUFFIXES = {
+    "inc", "incorporated", "corp", "corporation", "llc", "ltd", "limited",
+    "co", "company", "lp", "llp", "plc", "holdings",
+}
+
+
+def _suffix_word(token: str) -> str:
+    return re.sub(r"[^a-z]", "", token.lower())
+
+
+def _is_legal_suffix(token: str) -> bool:
+    return _suffix_word(token) in _LEGAL_SUFFIXES
+
+
+def normalize_company_name(name: str) -> str:
+    """Strip trailing legal suffixes: "Nucor Corporation" -> "Nucor", "Acme Co., Ltd." -> "Acme".
+
+    Returns the cleaned input unchanged if stripping would leave nothing.
+    """
+    cleaned = " ".join(str(name).replace(",", " ").split())
+    tokens = cleaned.split(" ") if cleaned else []
+    while len(tokens) > 1 and _is_legal_suffix(tokens[-1]):
+        tokens.pop()
+    result = " ".join(tokens).rstrip(" .,")
+    return result or cleaned
+
+
+def split_company_aliases(name: str) -> list[str]:
+    """Split "SpaceX,Space Exploration Technologies" into aliases, keeping "Nucor, Inc." whole."""
+    aliases: list[str] = []
+    for part in (x.strip() for x in str(name).split(",")):
+        if not part:
+            continue
+        if aliases and all(_is_legal_suffix(t) for t in part.split()):
+            aliases[-1] = f"{aliases[-1]}, {part}"
+        else:
+            aliases.append(part)
+    return aliases
+
+
+def company_search_terms(name: str) -> list[str]:
+    """Normalized, de-duplicated search terms for a name that may list comma-separated aliases."""
+    terms: list[str] = []
+    for alias in split_company_aliases(name) or [str(name)]:
+        term = normalize_company_name(alias)
+        if term and term.upper() not in {t.upper() for t in terms}:
+            terms.append(term)
+    return terms
+
+
 def search_manufacturer(
     client: EpaClient,
     name: str,
@@ -185,7 +239,65 @@ def search_manufacturer(
     manufacturing_only: bool = False,
     exclude_closed: bool = False,
 ) -> Manufacturer:
-    """Find candidate plants for a manufacturer name and dedupe by registry_id."""
+    """Find candidate plants for a manufacturer name (or comma-separated aliases).
+
+    Each alias is searched after stripping trailing legal suffixes; results from all
+    aliases are merged and deduplicated by registry_id with the usual ranking.
+    """
+    terms = company_search_terms(name)
+    if len(terms) <= 1:
+        term = terms[0] if terms else name
+        result = _search_one_name(
+            client,
+            term,
+            sources=sources,
+            max_per_source=max_per_source,
+            state=state,
+            manufacturing_only=manufacturing_only,
+            exclude_closed=exclude_closed,
+        )
+        result.query = name
+        if term.strip() != name.strip():
+            result.notes.insert(0, f"searched as {term!r}")
+        return result
+
+    merged = Manufacturer(query=name)
+    plants: dict[str, Plant] = {}
+    merged.notes.append("searched as " + ", ".join(repr(t) for t in terms))
+    for term in terms:
+        part = _search_one_name(
+            client,
+            term,
+            sources=sources,
+            max_per_source=max_per_source,
+            state=state,
+            manufacturing_only=manufacturing_only,
+            exclude_closed=exclude_closed,
+        )
+        for src, count in part.source_counts.items():
+            merged.source_counts[src] = merged.source_counts.get(src, 0) + count
+        merged.notes.extend(f"{term}: {n}" for n in part.notes)
+        for plant in part.plants:
+            for via in plant.matched_via:
+                _merge(plants, plant, via)
+    found = list(plants.values())
+    found.sort(
+        key=lambda p: (bool(p.tri_closed), "tri_parent" not in p.matched_via, -len(p.matched_via), p.state or "", p.name or "")
+    )
+    merged.plants = found
+    return merged
+
+
+def _search_one_name(
+    client: EpaClient,
+    name: str,
+    sources: Iterable[str] = ("tri_parent", "echo_name", "frs_name"),
+    max_per_source: int = 500,
+    state: str | None = None,
+    manufacturing_only: bool = False,
+    exclude_closed: bool = False,
+) -> Manufacturer:
+    """Find candidate plants for one search term and dedupe by registry_id."""
 
     def note_if_capped(src: str, fetched: int, total: int | None = None) -> None:
         if total is not None and total > fetched:
@@ -624,9 +736,9 @@ def enrich_plant(
         enriched.tri_latest_year = latest
         enriched.tri_chemical_count = n_chem
         known = {(c.name.upper(), c.role) for c in enriched.contacts}
-        for c in contacts:
-            if (c.name.upper(), c.role) not in known:
-                enriched.contacts.append(c)
+        for contact in contacts:
+            if (contact.name.upper(), contact.role) not in known:
+                enriched.contacts.append(contact)
         enriched.pollutants = pollutants
     else:
         notes.append("no TRI reporter linked to this registry_id")
@@ -863,3 +975,103 @@ def export(path: str | Path, manufacturer: Manufacturer | None, plants: list[Enr
 
 def manufacturer_to_dict(m: Manufacturer) -> dict[str, Any]:
     return asdict(m)
+
+
+# ---------------------------------------------------------------------- batch
+NAME_COLUMNS = ("company", "company_name", "name", "manufacturer", "query_company")
+
+
+def read_company_list(path: str | Path, name_col: str | None = None) -> list[str]:
+    """Read company names from a .csv (one column) or .txt (one name per line).
+
+    CSV: uses `name_col` if given, else the first of company / company_name / name /
+    manufacturer (case-insensitive), else the first column. TXT: blank lines and lines
+    starting with "#" are ignored.
+    """
+    path = Path(path)
+    names: list[str] = []
+    if path.suffix.lower() == ".csv":
+        with path.open(newline="", encoding="utf-8-sig") as fh:
+            reader = csv.reader(fh)
+            rows = [r for r in reader if any(c.strip() for c in r)]
+        if not rows:
+            return []
+        header = [h.strip() for h in rows[0]]
+        lower = [h.lower().replace(" ", "_") for h in header]
+        if name_col:
+            if name_col.strip().lower().replace(" ", "_") not in lower:
+                raise ValueError(f"column {name_col!r} not found in {path}; columns: {', '.join(header)}")
+            idx = lower.index(name_col.strip().lower().replace(" ", "_"))
+        else:
+            idx = next((lower.index(c) for c in NAME_COLUMNS if c in lower), 0)
+        names = [r[idx].strip() for r in rows[1:] if idx < len(r) and r[idx].strip()]
+    else:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                names.append(line)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for n in names:
+        if n.lower() not in seen:
+            seen.add(n.lower())
+            unique.append(n)
+    return unique
+
+
+def run_batch(
+    client: EpaClient,
+    companies: Iterable[str],
+    limit_per_company: int = 5,
+    **pipeline_kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Run the pipeline for each company name; a failure is recorded and the batch continues."""
+    results: list[dict[str, Any]] = []
+    for company in companies:
+        entry: dict[str, Any] = {"query_company": company, "manufacturer": None, "plants": [], "error": None}
+        try:
+            manufacturer, enriched = run_pipeline(client, company, limit=limit_per_company, **pipeline_kwargs)
+            entry["manufacturer"] = manufacturer
+            entry["plants"] = enriched
+        except Exception as exc:  # keep going: one bad company must not abort the batch
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            log.warning("batch: %s failed: %s", company, exc)
+        results.append(entry)
+    return results
+
+
+def export_batch_csv(path: str | Path, results: list[dict[str, Any]]) -> Path:
+    """One flat row per (query_company, plant), with query_company as the first column."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for entry in results:
+        for e in entry["plants"]:
+            rows.append({"query_company": entry["query_company"], **e.to_flat_row()})
+    fieldnames = ["query_company"]
+    for row in rows:
+        for k in row:
+            if k not in fieldnames:
+                fieldnames.append(k)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def batch_to_dict(results: list[dict[str, Any]]) -> dict[str, Any]:
+    companies = []
+    for entry in results:
+        m: Manufacturer | None = entry["manufacturer"]
+        companies.append(
+            {
+                "query_company": entry["query_company"],
+                "source_counts": m.source_counts if m else {},
+                "candidate_plants": len(m.plants) if m else 0,
+                "notes": m.notes if m else [],
+                "error": entry["error"],
+                "plants": [e.to_dict() for e in entry["plants"]],
+            }
+        )
+    return {"companies": companies}
